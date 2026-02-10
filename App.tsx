@@ -5,39 +5,71 @@ import { CustomerInfo, ServiceItem, InvoiceData } from './types';
 import { SERVICE_OPTIONS } from './constants';
 
 const App: React.FC = () => {
+  // 1. SAFE STATE INITIALIZATION
+  const getSafeStorage = (key: string, defaultValue: any) => {
+    try {
+      const saved = localStorage.getItem(key);
+      if (saved === null) return defaultValue;
+      return JSON.parse(saved);
+    } catch (e) {
+      console.error(`Error loading ${key} from storage`, e);
+      return defaultValue;
+    }
+  };
+
   const [invoiceId, setInvoiceId] = useState<number>(() => {
     const saved = localStorage.getItem('ccs_last_id');
     return saved ? parseInt(saved) : 1001;
   });
 
-  const [customer, setCustomer] = useState<CustomerInfo>({
-    name: '',
-    vehicleNo: '',
-    mobileNo: '',
+  const [customer, setCustomer] = useState<CustomerInfo>(() => 
+    getSafeStorage('ccs_active_draft_customer', { name: '', vehicleNo: '', mobileNo: '' })
+  );
+
+  const [items, setItems] = useState<ServiceItem[]>(() => 
+    getSafeStorage('ccs_active_draft_items', [{ id: uuidv4(), description: '', quantity: 1, rate: 0 }])
+  );
+
+  const [gstEnabled, setGstEnabled] = useState<boolean>(() => {
+    const saved = localStorage.getItem('ccs_active_draft_gst');
+    return saved !== null ? JSON.parse(saved) : true;
   });
 
-  const [items, setItems] = useState<ServiceItem[]>([
-    { id: uuidv4(), description: '', quantity: 1, rate: 0 }
-  ]);
+  const [invoiceDate, setInvoiceDate] = useState<string>(() => 
+    localStorage.getItem('ccs_active_draft_date') || 
+    new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
+  );
 
-  const [gstEnabled, setGstEnabled] = useState(true);
+  const [history, setHistory] = useState<InvoiceData[]>(() => 
+    getSafeStorage('ccs_history', [])
+  );
+
   const [isGenerating, setIsGenerating] = useState(false);
-  const [history, setHistory] = useState<InvoiceData[]>(() => {
-    const saved = localStorage.getItem('ccs_history');
-    return saved ? JSON.parse(saved) : [];
-  });
   const [showHistory, setShowHistory] = useState(false);
 
-  const currentDate = useMemo(() => {
-    return new Date().toLocaleDateString('en-GB', {
-      day: '2-digit',
-      month: 'short',
-      year: 'numeric'
-    });
-  }, []);
+  // 2. PERSISTENCE
+  useEffect(() => {
+    localStorage.setItem('ccs_active_draft_customer', JSON.stringify(customer));
+    localStorage.setItem('ccs_active_draft_items', JSON.stringify(items));
+    localStorage.setItem('ccs_active_draft_gst', JSON.stringify(gstEnabled));
+    localStorage.setItem('ccs_active_draft_date', invoiceDate);
+  }, [customer, items, gstEnabled, invoiceDate]);
 
+  useEffect(() => {
+    localStorage.setItem('ccs_history', JSON.stringify(history));
+  }, [history]);
+
+  useEffect(() => {
+    localStorage.setItem('ccs_last_id', invoiceId.toString());
+  }, [invoiceId]);
+
+  // 3. ROBUST CALCULATIONS
   const subTotal = useMemo(() => {
-    return items.reduce((sum, item) => sum + (item.quantity * item.rate), 0);
+    return items.reduce((sum, item) => {
+      const q = Number(item.quantity) || 0;
+      const r = Number(item.rate) || 0;
+      return sum + (q * r);
+    }, 0);
   }, [items]);
 
   const taxAmount = useMemo(() => {
@@ -46,305 +78,345 @@ const App: React.FC = () => {
 
   const grandTotal = subTotal + taxAmount;
 
+  // 4. ACTIONS
   const addRow = () => {
-    setItems([...items, { id: uuidv4(), description: '', quantity: 1, rate: 0 }]);
+    setItems(prev => [...prev, { id: uuidv4(), description: '', quantity: 1, rate: 0 }]);
   };
 
   const removeRow = (id: string) => {
-    if (items.length > 1) {
-      setItems(items.filter(item => item.id !== id));
-    } else {
-      setItems([{ id: uuidv4(), description: '', quantity: 1, rate: 0 }]);
-    }
+    setItems(prev => prev.length > 1 ? prev.filter(item => item.id !== id) : [{ id: uuidv4(), description: '', quantity: 1, rate: 0 }]);
   };
 
   const updateItem = (id: string, field: keyof ServiceItem, value: any) => {
-    setItems(items.map(item => item.id === id ? { ...item, [field]: value } : item));
+    setItems(prev => prev.map(item => item.id === id ? { ...item, [field]: value } : item));
+  };
+
+  const startNewInvoice = () => {
+    const lastSavedId = parseInt(localStorage.getItem('ccs_last_id') || '1001');
+    setInvoiceId(lastSavedId);
+    setCustomer({ name: '', vehicleNo: '', mobileNo: '' });
+    setItems([{ id: uuidv4(), description: '', quantity: 1, rate: 0 }]);
+    setInvoiceDate(new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }));
+    setGstEnabled(true);
+    setShowHistory(false);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
   const resetForm = () => {
-    if (window.confirm("Are you sure you want to clear all data?")) {
-      setCustomer({ name: '', vehicleNo: '', mobileNo: '' });
-      setItems([{ id: uuidv4(), description: '', quantity: 1, rate: 0 }]);
+    if (window.confirm("Clear current draft? Unsaved changes will be lost.")) {
+      startNewInvoice();
     }
   };
 
-  const loadInvoice = (invoice: InvoiceData) => {
+  const saveToHistory = useCallback(() => {
+    const newRecord: InvoiceData = {
+      id: uuidv4(),
+      invoiceId,
+      date: invoiceDate,
+      customer: { ...customer },
+      items: [...items],
+      gstEnabled,
+      grandTotal
+    };
+
+    setHistory(prev => {
+      const filtered = prev.filter(h => h.invoiceId !== invoiceId);
+      return [newRecord, ...filtered].slice(0, 100);
+    });
+  }, [invoiceId, customer, items, invoiceDate, gstEnabled, grandTotal]);
+
+  const generatePDF = async () => {
+    const element = document.getElementById('invoice-capture');
+    // @ts-ignore
+    const html2pdf = window.html2pdf;
+
+    if (!element || isGenerating) return;
+    if (!html2pdf) {
+      alert("PDF library not loaded. Please check your internet connection.");
+      return;
+    }
+
+    if (!customer.name.trim() || !customer.vehicleNo.trim()) {
+      alert("Please fill in Customer Name and Vehicle Number.");
+      return;
+    }
+
+    try {
+      setIsGenerating(true);
+      
+      // Wait for React to potentially re-render if we were to use state-based printing flags
+      await new Promise(resolve => setTimeout(resolve, 300));
+
+      const opt = {
+        margin: 0,
+        filename: `CCS_${invoiceId}_${customer.name.replace(/[^a-z0-9]/gi, '_')}.pdf`,
+        image: { type: 'jpeg', quality: 0.98 },
+        html2canvas: { 
+          scale: 2, 
+          useCORS: true, 
+          letterRendering: true,
+          scrollY: -window.scrollY // Fix for offset capture
+        },
+        jsPDF: { unit: 'mm', format: 'a4', orientation: 'portrait' }
+      };
+
+      await html2pdf().set(opt).from(element).save();
+      
+      saveToHistory();
+      setInvoiceId(prev => prev + 1);
+      
+      alert(`Invoice #CCS-${invoiceId} generated and saved!`);
+    } catch (error) {
+      console.error("PDF generation failed:", error);
+      alert("Error generating PDF. Please try again.");
+    } finally {
+      setIsGenerating(false);
+    }
+  };
+
+  const shareOnWhatsApp = () => {
+    if (!customer.mobileNo || customer.mobileNo.length < 10) {
+      alert("Please enter a valid 10-digit mobile number.");
+      return;
+    }
+    
+    const message = encodeURIComponent(`*CITY CAR SERVICES*\n---------------------------\nHello *${customer.name}*,\nYour Bill #CCS-${invoiceId} is ready.\n\n*Vehicle:* ${customer.vehicleNo}\n*Amount:* ₹${grandTotal.toLocaleString('en-IN')}\n\nPlease find the PDF invoice attached.\n\nThank you!`);
+    const cleanPhone = customer.mobileNo.replace(/\D/g, '');
+    const finalPhone = cleanPhone.length === 10 ? `91${cleanPhone}` : cleanPhone;
+    
+    window.open(`https://wa.me/${finalPhone}?text=${message}`, '_blank');
+  };
+
+  const loadInvoiceFromHistory = (invoice: InvoiceData) => {
     setInvoiceId(invoice.invoiceId);
     setCustomer(invoice.customer);
     setItems(invoice.items);
     setGstEnabled(invoice.gstEnabled);
+    setInvoiceDate(invoice.date);
     setShowHistory(false);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   };
-
-  const deleteHistoryItem = (id: string, e: React.MouseEvent) => {
-    e.stopPropagation();
-    const newHistory = history.filter(h => h.id !== id);
-    setHistory(newHistory);
-    localStorage.setItem('ccs_history', JSON.stringify(newHistory));
-  };
-
-  const generatePDF = useCallback(async () => {
-    const element = document.getElementById('invoice-capture');
-    if (!element) return;
-
-    setIsGenerating(true);
-    element.classList.add('is-printing');
-
-    const opt = {
-      margin: 0,
-      filename: `CCS_Invoice_${invoiceId}_${customer.name.replace(/\s+/g, '_') || 'Customer'}.pdf`,
-      image: { type: 'jpeg', quality: 1.0 },
-      html2canvas: { 
-        scale: 4, 
-        useCORS: true, 
-        letterRendering: false,
-        backgroundColor: '#ffffff',
-        logging: false
-      },
-      jsPDF: { unit: 'mm', format: 'a4', orientation: 'portrait', compress: true }
-    };
-
-    try {
-      // @ts-ignore
-      await window.html2pdf().set(opt).from(element).save();
-      
-      // Save to history
-      const newRecord: InvoiceData = {
-        id: uuidv4(),
-        invoiceId,
-        date: currentDate,
-        customer,
-        items,
-        gstEnabled,
-        grandTotal
-      };
-      
-      const newHistory = [newRecord, ...history].slice(0, 50); // Keep last 50
-      setHistory(newHistory);
-      localStorage.setItem('ccs_history', JSON.stringify(newHistory));
-
-      const nextId = invoiceId + 1;
-      setInvoiceId(nextId);
-      localStorage.setItem('ccs_last_id', nextId.toString());
-    } catch (error) {
-      console.error("PDF Generation failed", error);
-    } finally {
-      element.classList.remove('is-printing');
-      setIsGenerating(false);
-    }
-  }, [invoiceId, customer, items, history, currentDate, gstEnabled, grandTotal]);
 
   return (
-    <div className="min-h-screen flex flex-col bg-slate-200 overflow-hidden relative">
-      {/* History Sidebar */}
-      <div className={`fixed inset-y-0 left-0 w-80 bg-white z-[60] shadow-2xl transform transition-transform duration-300 ease-in-out no-print ${showHistory ? 'translate-x-0' : '-translate-x-full'}`}>
-        <div className="p-6 h-full flex flex-col">
-          <div className="flex justify-between items-center mb-6">
-            <h2 className="text-xl font-black text-black">INVOICE HISTORY</h2>
-            <button onClick={() => setShowHistory(false)} className="text-black hover:text-red-500">
-              <i className="fa-solid fa-xmark text-xl"></i>
-            </button>
-          </div>
-          <div className="flex-1 overflow-y-auto space-y-4 custom-h-scroll pr-2">
-            {history.length === 0 ? (
-              <p className="text-black text-sm text-center mt-10 opacity-50 font-bold italic">No history yet.</p>
-            ) : (
-              history.map((h) => (
-                <div 
-                  key={h.id} 
-                  onClick={() => loadInvoice(h)}
-                  className="p-4 border border-slate-300 rounded-xl hover:bg-blue-50 cursor-pointer group transition-all"
-                >
-                  <div className="flex justify-between items-start mb-1">
-                    <span className="text-xs font-black text-black">#CCS-{h.invoiceId}</span>
-                    <button onClick={(e) => deleteHistoryItem(h.id, e)} className="text-slate-300 group-hover:text-red-500 transition-colors">
-                      <i className="fa-solid fa-trash-can text-[10px]"></i>
-                    </button>
-                  </div>
-                  <h3 className="text-sm font-black text-black truncate">{h.customer.name || 'Unknown'}</h3>
-                  <p className="text-[10px] font-bold text-black opacity-70 mb-2">{h.customer.vehicleNo || 'No Plate'}</p>
-                  <div className="flex justify-between items-center border-t border-slate-200 pt-2">
-                    <span className="text-[9px] font-black text-black">{h.date}</span>
-                    <span className="text-xs font-black text-blue-700">₹{h.grandTotal.toLocaleString('en-IN')}</span>
-                  </div>
+    <div className={`min-h-screen flex flex-col bg-slate-200 overflow-hidden relative ${isGenerating ? 'is-printing' : ''}`}>
+      {/* Sidebar - History Log */}
+      <div className={`fixed inset-y-0 left-0 w-80 bg-white z-[60] shadow-2xl transform transition-transform duration-300 ease-in-out no-print border-r-2 border-slate-300 flex flex-col ${showHistory ? 'translate-x-0' : '-translate-x-full'}`}>
+        <div className="p-6 border-b border-slate-100 flex justify-between items-center bg-slate-50">
+          <h2 className="text-xl font-black text-black tracking-tight flex items-center gap-2">
+            <i className="fa-solid fa-clock-rotate-left text-[#0b5fb4]"></i>
+            HISTORY
+          </h2>
+          <button onClick={() => setShowHistory(false)} className="text-slate-400 hover:text-red-500 transition-colors">
+            <i className="fa-solid fa-xmark text-2xl"></i>
+          </button>
+        </div>
+
+        <div className="p-4 bg-slate-50 border-b border-slate-100">
+           <button onClick={startNewInvoice} className="w-full bg-[#0b5fb4] text-white font-black text-xs uppercase tracking-widest py-3 rounded-xl shadow-lg hover:shadow-blue-200 transition-all active:scale-95 flex items-center justify-center gap-2">
+             <i className="fa-solid fa-plus-circle"></i> NEW INVOICE
+           </button>
+        </div>
+
+        <div className="flex-1 overflow-y-auto custom-h-scroll p-4 space-y-3">
+          {history.length === 0 ? (
+            <div className="text-center py-20 opacity-20">
+              <i className="fa-solid fa-receipt text-6xl mb-4"></i>
+              <p className="text-[10px] font-black uppercase tracking-[0.2em]">No Records Found</p>
+            </div>
+          ) : (
+            history.map((h) => (
+              <div 
+                key={h.id} 
+                onClick={() => loadInvoiceFromHistory(h)} 
+                className={`p-4 border-2 rounded-2xl cursor-pointer transition-all relative group ${invoiceId === h.invoiceId ? 'border-[#0b5fb4] bg-blue-50' : 'border-slate-100 hover:border-blue-300 hover:bg-slate-50'}`}
+              >
+                <div className="flex justify-between items-start mb-2">
+                  <span className="text-[9px] font-black text-white bg-black px-2 py-0.5 rounded">#CCS-{h.invoiceId}</span>
+                  <button 
+                    onClick={(e) => { e.stopPropagation(); if(confirm("Delete?")) setHistory(prev => prev.filter(x => x.id !== h.id)) }} 
+                    className="text-slate-300 hover:text-red-500 opacity-0 group-hover:opacity-100"
+                  >
+                    <i className="fa-solid fa-trash-can text-sm"></i>
+                  </button>
                 </div>
-              ))
-            )}
-          </div>
+                <h3 className="text-sm font-black text-black truncate uppercase tracking-tighter leading-tight">{h.customer.name || 'Untitled'}</h3>
+                <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mt-1">{h.customer.vehicleNo || 'No Vehicle'}</p>
+                <div className="flex justify-between items-center mt-3 pt-2 border-t border-black/5">
+                  <span className="text-[9px] font-bold text-slate-400">{h.date}</span>
+                  <span className="text-sm font-black text-[#0b5fb4]">₹{Number(h.grandTotal).toLocaleString('en-IN')}</span>
+                </div>
+              </div>
+            ))
+          )}
         </div>
       </div>
 
-      {/* Top Navbar */}
-      <header className="no-print sticky top-0 z-50 bg-white border-b border-slate-300 px-8 py-3 flex justify-between items-center shadow-md">
+      {/* Control Bar */}
+      <header className="no-print sticky top-0 z-50 bg-white border-b-2 border-slate-300 px-6 py-3 flex flex-wrap gap-4 justify-between items-center shadow-md">
         <div className="flex items-center gap-4">
-          <button 
-            onClick={() => setShowHistory(true)}
-            className="bg-black text-white p-2.5 rounded-xl hover:bg-slate-800 transition-all shadow-lg active:scale-95"
-          >
-            <i className="fa-solid fa-clock-rotate-left"></i>
+          <button onClick={() => setShowHistory(true)} className="bg-black text-white px-5 py-2.5 rounded-xl hover:bg-slate-800 transition-all flex items-center gap-3 shadow-lg">
+            <i className="fa-solid fa-bars-staggered"></i>
+            <span className="text-[10px] font-black uppercase tracking-widest">History</span>
           </button>
-          <div className="bg-[#0b5fb4] text-white p-2.5 rounded-xl shadow-lg">
-            <i className="fa-solid fa-car-side text-xl"></i>
-          </div>
-          <div>
-            <h1 className="text-lg font-black text-black leading-none">CITY CAR SERVICES</h1>
-            <p className="text-[10px] font-bold text-black uppercase tracking-widest mt-1">Professional Billing Suite</p>
+          <div className="h-8 w-px bg-slate-200 hidden sm:block"></div>
+          <div className="flex items-center gap-3">
+            <div className="bg-[#0b5fb4] text-white p-2 rounded-xl shadow-inner">
+              <i className="fa-solid fa-gas-pump text-lg"></i>
+            </div>
+            <div className="hidden lg:block">
+              <h1 className="text-base font-black text-black leading-none">CITY CAR SERVICES</h1>
+              <p className="text-[9px] font-bold text-[#0b5fb4] uppercase tracking-widest mt-0.5">Billing & Operations</p>
+            </div>
           </div>
         </div>
         
-        <div className="flex gap-4 items-center">
-          <button 
-            onClick={resetForm}
-            className="text-black hover:text-red-600 font-black text-xs uppercase tracking-wider transition-colors px-3 py-1"
-          >
-            Clear Editor
+        <div className="flex gap-2 items-center">
+          <button onClick={resetForm} className="text-slate-400 hover:text-red-600 font-black text-[10px] uppercase tracking-wider px-3 py-2">
+            Clear
+          </button>
+          <button onClick={shareOnWhatsApp} className="bg-[#25D366] text-white px-5 py-2.5 rounded-xl font-black text-[10px] tracking-widest transition-all shadow-lg hover:bg-[#128C7E] flex items-center gap-2">
+            <i className="fa-brands fa-whatsapp text-lg"></i>
+            WHATSAPP
           </button>
           <button 
             onClick={generatePDF}
-            disabled={isGenerating || !customer.name}
-            className={`flex items-center gap-2 px-8 py-2.5 rounded-full font-black text-xs tracking-widest transition-all ${
-              isGenerating || !customer.name
-              ? 'bg-slate-300 text-slate-500 cursor-not-allowed' 
-              : 'bg-[#0b5fb4] hover:bg-[#094d92] text-white shadow-xl shadow-blue-200 active:scale-95 border-b-4 border-blue-900'
-            }`}
+            disabled={isGenerating}
+            className={`flex items-center gap-2 px-6 py-2.5 rounded-xl font-black text-[10px] tracking-widest transition-all shadow-lg ${isGenerating ? 'bg-slate-400 text-white cursor-not-allowed' : 'bg-[#0b5fb4] hover:bg-[#094d92] text-white'}`}
           >
-            {isGenerating ? <i className="fa-solid fa-spinner animate-spin"></i> : <i className="fa-solid fa-file-pdf"></i>}
-            {isGenerating ? 'SAVING...' : 'GENERATE & SAVE'}
+            {isGenerating ? <i className="fa-solid fa-circle-notch animate-spin"></i> : <i className="fa-solid fa-print text-lg"></i>}
+            {isGenerating ? 'SAVING...' : 'SAVE & PRINT'}
           </button>
         </div>
       </header>
 
-      {/* Main Container */}
-      <main className="flex-1 overflow-auto p-4 md:p-10 custom-h-scroll flex justify-center items-start">
-        <div className="min-w-fit mx-auto">
-          {/* WYSIWYG Document */}
-          <div id="invoice-capture" className="a4-container bg-white shadow-2xl overflow-hidden relative mx-auto flex flex-col">
+      {/* Canvas Area */}
+      <main className="flex-1 overflow-auto p-4 sm:p-8 custom-h-scroll flex justify-center bg-slate-100">
+        <div className="pb-20 max-w-full">
+          <div id="invoice-capture" className="a4-container bg-white shadow-2xl relative mx-auto flex flex-col border border-slate-300">
             
-            {/* Header Section */}
+            {/* Header Banner */}
             <div className="bg-[#0b5fb4] text-white shrink-0">
-              <div className="bg-black/20 px-10 py-2 flex justify-between text-[10px] font-black tracking-widest uppercase">
+              <div className="bg-black/20 px-10 py-2.5 flex justify-between text-[10px] font-black tracking-widest uppercase border-b border-white/5">
                 <span className="flex items-center gap-2"><i className="fa-solid fa-phone text-[#ffda00]"></i> 8698228740 / 9130172939</span>
-                <span className="bg-white text-black px-4 py-0.5 rounded-full font-black border border-black shadow-sm">BRANCH-2</span>
+                <span className="bg-white text-black px-3 py-0.5 rounded-full font-black text-[9px]">BRANCH-2</span>
                 <span>PUNE, MAHARASHTRA</span>
               </div>
               
-              <div className="flex items-center px-12 py-10 gap-10">
-                <div className="w-28 h-28 bg-white rounded-3xl flex items-center justify-center p-3 shadow-xl shrink-0 border-2 border-black/10">
+              <div className="flex items-center px-12 py-12 gap-8">
+                <div className="w-24 h-24 bg-white rounded-3xl flex items-center justify-center p-3 shadow-2xl shrink-0 border-2 border-white/20">
                   <img src="https://raw.githubusercontent.com/Studnit/carservice/main/image.png" alt="Logo" className="max-w-full max-h-full object-contain" />
                 </div>
                 <div className="flex-1 text-center">
-                  <h1 className="text-[3rem] font-black tracking-tighter leading-none mb-1 text-white drop-shadow-md">CITY CAR SERVICES</h1>
-                  <span className="block text-2xl font-bold text-[#ffda00] tracking-widest mb-3 font-marathi drop-shadow-sm">सिटी कार सर्व्हिसेस</span>
-                  <div className="inline-block px-6 py-2 bg-black/10 rounded-full border border-white/20 text-[11px] font-bold uppercase tracking-widest">
+                  <h1 className="text-[2.8rem] font-black tracking-tighter leading-none mb-1 text-white">CITY CAR SERVICES</h1>
+                  <span className="block text-xl font-bold text-[#ffda00] tracking-widest mb-4 font-marathi leading-none">सिटी कार सर्व्हिसेस</span>
+                  <div className="inline-block px-8 py-2 bg-black/10 rounded-xl border border-white/10 text-[10px] font-black uppercase tracking-[0.2em] backdrop-blur-sm">
                     Radha Chowk, Mahalunge Road, Baner, Pune - 411045
                   </div>
                 </div>
-                <div className="w-28 h-28 bg-white/10 rounded-3xl flex items-center justify-center p-3 backdrop-blur-sm border border-white/20 shrink-0 invisible lg:visible">
-                  <img src="https://raw.githubusercontent.com/Studnit/carservice/main/image.png" alt="Logo" className="max-w-full max-h-full object-contain opacity-30 grayscale brightness-200" />
+                <div className="w-24 h-24 shrink-0 hidden lg:block opacity-10">
+                   <i className="fa-solid fa-car-burst text-8xl"></i>
                 </div>
               </div>
             </div>
 
-            {/* Body Section */}
-            <div className="px-12 py-10 flex-1 flex flex-col bg-white">
+            {/* Form Body */}
+            <div className="px-14 py-12 flex-1 flex flex-col bg-white">
               
               <div className="flex justify-between items-end mb-12">
                 <div>
-                  <h2 className="text-black font-black text-3xl tracking-tighter mb-1 uppercase">TAX INVOICE <span className="text-[#0b5fb4] font-light mx-2">|</span> <span className="text-xl font-marathi">बिल</span></h2>
-                  <p className="text-black font-black text-[11px] uppercase tracking-[0.3em] opacity-60">{currentDate}</p>
+                  <h2 className="text-black font-black text-3xl tracking-tighter mb-1 uppercase flex items-center gap-3">
+                    TAX INVOICE <span className="text-[#0b5fb4] font-thin">/</span> <span className="text-2xl font-marathi">बिल</span>
+                  </h2>
+                  <p className="text-black font-black text-[11px] uppercase tracking-[0.4em] opacity-40">{invoiceDate}</p>
                 </div>
                 <div className="text-right">
-                  <span className="text-[10px] text-black font-black uppercase tracking-widest block mb-1 opacity-50">Reference ID</span>
-                  <div className="text-4xl font-black text-black tracking-tighter">#CCS-{invoiceId}</div>
+                  <span className="text-[10px] text-black font-black uppercase tracking-[0.2em] block mb-1 opacity-25 font-marathi">बिल क्रमांक</span>
+                  <div className="text-4xl font-black text-black tracking-tighter leading-none">#CCS-{invoiceId}</div>
                 </div>
               </div>
 
               {/* Customer Info */}
-              <div className="grid grid-cols-3 gap-8 pb-10 mb-8 border-b-2 border-black/5">
-                <div className="space-y-1.5">
-                  <label className="block text-[10px] font-black text-black uppercase tracking-widest">Customer Name <span className="text-[9px] font-marathi">(नाव)</span></label>
+              <div className="grid grid-cols-3 gap-8 pb-10 mb-10 border-b-2 border-black/5">
+                <div className="space-y-2">
+                  <label className="block text-[10px] font-black text-black uppercase tracking-widest">Customer Name <span className="font-marathi text-[9px] ml-1">(नाव)</span></label>
                   <input 
                     type="text"
-                    placeholder="Enter Name"
+                    placeholder="NAME"
                     value={customer.name}
-                    onChange={(e) => setCustomer({...customer, name: e.target.value})}
-                    className="w-full bg-white border border-slate-300 focus:border-[#0b5fb4] focus:ring-4 focus:ring-blue-100 outline-none px-3 py-2 text-[14px] font-black text-black rounded-lg transition-all"
+                    onChange={(e) => setCustomer({...customer, name: e.target.value.toUpperCase()})}
+                    className="w-full bg-slate-50 border border-slate-200 focus:border-[#0b5fb4] focus:bg-white outline-none px-4 py-3 text-[14px] font-black text-black rounded-xl transition-all"
                   />
                 </div>
-                <div className="space-y-1.5">
-                  <label className="block text-[10px] font-black text-black uppercase tracking-widest">Vehicle Number <span className="text-[9px] font-marathi">(गाडी क्र.)</span></label>
+                <div className="space-y-2">
+                  <label className="block text-[10px] font-black text-black uppercase tracking-widest">Vehicle No. <span className="font-marathi text-[9px] ml-1">(गाडी क्र.)</span></label>
                   <input 
                     type="text"
-                    placeholder="MH 12 XX 0000"
+                    placeholder="MH XX 0000"
                     value={customer.vehicleNo}
                     onChange={(e) => setCustomer({...customer, vehicleNo: e.target.value.toUpperCase()})}
-                    className="w-full bg-white border border-slate-300 focus:border-[#0b5fb4] focus:ring-4 focus:ring-blue-100 outline-none px-3 py-2 text-[14px] font-black text-blue-700 uppercase rounded-lg transition-all"
+                    className="w-full bg-slate-50 border border-slate-200 focus:border-[#0b5fb4] focus:bg-white outline-none px-4 py-3 text-[14px] font-black text-[#0b5fb4] uppercase rounded-xl transition-all"
                   />
                 </div>
-                <div className="space-y-1.5">
-                  <label className="block text-[10px] font-black text-black uppercase tracking-widest">Contact Number <span className="text-[9px] font-marathi">(संपर्क)</span></label>
+                <div className="space-y-2">
+                  <label className="block text-[10px] font-black text-black uppercase tracking-widest">Mobile <span className="font-marathi text-[9px] ml-1">(संपर्क)</span></label>
                   <input 
                     type="text"
-                    placeholder="98XXXXXXXX"
+                    placeholder="91..."
                     value={customer.mobileNo}
                     onChange={(e) => setCustomer({...customer, mobileNo: e.target.value})}
-                    className="w-full bg-white border border-slate-300 focus:border-[#0b5fb4] focus:ring-4 focus:ring-blue-100 outline-none px-3 py-2 text-[14px] font-black text-black rounded-lg transition-all"
+                    className="w-full bg-slate-50 border border-slate-200 focus:border-[#0b5fb4] focus:bg-white outline-none px-4 py-3 text-[14px] font-black text-black rounded-xl transition-all"
                   />
                 </div>
               </div>
 
-              {/* Service Items Table */}
+              {/* Table */}
               <div className="flex-1">
                 <table className="w-full border-collapse">
                   <thead>
                     <tr className="bg-black text-white text-[10px] font-black uppercase tracking-[0.2em]">
-                      <th className="py-4 text-center w-12 border-r border-white/10">#</th>
-                      <th className="py-4 text-left px-6 border-r border-white/10">Service Description <span className="text-[8px] opacity-70 font-marathi">/ कामाचा तपशील</span></th>
-                      <th className="py-4 text-center w-20 border-r border-white/10">Qty</th>
-                      <th className="py-4 text-right w-32 px-6 border-r border-white/10">Rate (₹)</th>
-                      <th className="py-4 text-right w-40 px-6">Total (₹)</th>
-                      <th className="no-print py-4 w-10"></th>
+                      <th className="py-4 text-center w-14 border border-black">SR.</th>
+                      <th className="py-4 text-left px-8 border border-black min-w-[350px]">Work Description <span className="text-[8px] opacity-70 font-marathi ml-2">/ कामाचा तपशील</span></th>
+                      <th className="py-4 text-center w-16 border border-black">Qty</th>
+                      <th className="py-4 text-right w-28 px-4 border border-black">Rate</th>
+                      <th className="py-4 text-right w-40 pr-8 border border-black">Total (₹)</th>
+                      <th className="no-print py-4 w-10 border border-black"></th>
                     </tr>
                   </thead>
-                  <tbody className="text-[13px] border border-black/10">
+                  <tbody className="text-[14px]">
                     {items.map((item, idx) => (
-                      <tr key={item.id} className="border-b border-black/5 group transition-colors hover:bg-slate-50">
-                        <td className="py-3 text-center text-black font-black opacity-30">{idx + 1}</td>
-                        <td className="py-3 px-4 relative">
+                      <tr key={item.id} className="group hover:bg-slate-50 border-b border-black">
+                        <td className="py-4 text-center text-black font-black opacity-30 border-r border-black">{idx + 1}</td>
+                        <td className="py-2 px-6 border-r border-black">
                           <input 
                             list="services-list"
-                            placeholder="Type or select service..."
+                            placeholder="Service name..."
                             value={item.description}
                             onChange={(e) => updateItem(item.id, 'description', e.target.value)}
-                            className="w-full bg-white border border-slate-200 focus:border-[#0b5fb4] outline-none px-3 py-1.5 font-bold text-black rounded transition-all"
+                            className="w-full bg-transparent border-none outline-none font-bold text-black py-2"
                           />
                         </td>
-                        <td className="py-3 px-2">
+                        <td className="py-2 border-r border-black">
                           <input 
                             type="number"
                             value={item.quantity}
-                            onChange={(e) => updateItem(item.id, 'quantity', parseFloat(e.target.value) || 0)}
-                            className="w-full bg-white border border-slate-200 focus:border-[#0b5fb4] outline-none text-center font-black text-black py-1.5 rounded"
+                            onChange={(e) => updateItem(item.id, 'quantity', e.target.value)}
+                            className="w-full bg-transparent border-none outline-none text-center font-black text-black"
                           />
                         </td>
-                        <td className="py-3 px-4">
+                        <td className="py-2 px-2 border-r border-black">
                           <input 
                             type="number"
                             value={item.rate}
-                            onChange={(e) => updateItem(item.id, 'rate', parseFloat(e.target.value) || 0)}
-                            className="w-full bg-white border border-slate-200 focus:border-[#0b5fb4] outline-none text-right font-black text-black py-1.5 px-3 rounded"
+                            onChange={(e) => updateItem(item.id, 'rate', e.target.value)}
+                            className="w-full bg-transparent border-none outline-none text-right font-black text-black pr-2"
                           />
                         </td>
-                        <td className="py-3 text-right font-black text-black px-6 text-sm">
-                          ₹{(item.quantity * item.rate).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                        <td className="py-4 text-right font-black text-black pr-8 border-r border-black text-base">
+                          { (Number(item.quantity) * Number(item.rate)).toLocaleString('en-IN', { minimumFractionDigits: 2 }) }
                         </td>
-                        <td className="no-print py-3 text-center">
-                          <button 
-                            onClick={() => removeRow(item.id)}
-                            className="text-slate-300 hover:text-red-600 transition-colors"
-                          >
-                            <i className="fa-solid fa-trash-can"></i>
+                        <td className="no-print py-4 text-center border-r border-black">
+                          <button onClick={() => removeRow(item.id)} className="text-slate-200 hover:text-red-500 px-2">
+                            <i className="fa-solid fa-circle-xmark text-lg"></i>
                           </button>
                         </td>
                       </tr>
@@ -353,43 +425,40 @@ const App: React.FC = () => {
                 </table>
                 <button 
                   onClick={addRow}
-                  className="no-print mt-6 text-[10px] font-black uppercase tracking-[0.3em] text-white bg-[#0b5fb4] hover:bg-[#094d92] flex items-center gap-2 px-6 py-2.5 rounded-xl shadow-lg shadow-blue-100 transition-all active:scale-95"
+                  className="no-print mt-8 text-[11px] font-black uppercase tracking-[0.3em] text-white bg-black hover:bg-slate-800 flex items-center gap-3 px-8 py-3.5 rounded-2xl shadow-xl transition-all active:scale-95"
                 >
-                  <i className="fa-solid fa-plus-circle"></i>
-                  Add Line Item
+                  <i className="fa-solid fa-plus-circle text-lg"></i> Add New Row
                 </button>
               </div>
 
-              {/* Footer Summary */}
-              <div className="mt-auto pt-12 flex gap-12 items-end">
+              {/* Calculations */}
+              <div className="mt-14 pt-10 border-t border-black/5 flex gap-14 items-end">
                 <div className="flex-1">
-                  <div className="bg-slate-100 rounded-3xl p-6 border border-black/5 text-[10px] leading-relaxed relative overflow-hidden">
-                    <div className="absolute top-0 right-0 w-24 h-24 bg-black/5 rounded-full -mr-12 -mt-12"></div>
-                    <h5 className="font-black text-black uppercase tracking-widest mb-4 border-b-2 border-black/10 pb-2 flex items-center gap-2">
-                      <i className="fa-solid fa-shield-halved text-[#0b5fb4]"></i>
-                      Terms & Conditions <span className="font-marathi">/ अटी आणि शर्ती</span>
+                  <div className="bg-slate-50 rounded-[2.5rem] p-8 border border-black/5 text-[11px] leading-relaxed relative overflow-hidden">
+                    <h5 className="font-black text-black uppercase tracking-[0.2em] mb-4 border-b border-black/10 pb-2 flex items-center gap-3">
+                      <i className="fa-solid fa-file-contract text-[#0b5fb4]"></i>
+                      Terms & Conditions <span className="font-marathi text-[9px]">/ अटी आणि शर्ती</span>
                     </h5>
-                    <ul className="space-y-2 font-black text-black opacity-70">
-                      <li><span className="text-[#0b5fb4] mr-2">•</span> All warranties are subject to original equipment manufacturer's policies.</li>
-                      <li><span className="text-[#0b5fb4] mr-2">•</span> Full payment is mandatory prior to the release of the vehicle.</li>
-                      <li><span className="text-[#0b5fb4] mr-2">•</span> City Car Services reserves the right to retain vehicle until dues are cleared.</li>
-                      <li><span className="text-[#0b5fb4] mr-2">•</span> Disputes will be handled under the jurisdiction of Pune courts only.</li>
+                    <ul className="space-y-2 font-bold text-black opacity-60 list-disc pl-5">
+                      <li>Warranty as per official manufacturer terms only.</li>
+                      <li>Payment must be settled in full before vehicle delivery.</li>
+                      <li>Any dispute subject to Pune jurisdiction only.</li>
                     </ul>
                   </div>
                 </div>
 
                 <div className="w-80 space-y-4">
-                  <div className="flex justify-between items-center text-[11px] font-black uppercase tracking-widest text-black px-2">
-                    <span>Sub-Total <span className="opacity-40 ml-1">एकूण</span></span>
-                    <span className="text-black font-black text-lg">₹{subTotal.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</span>
+                  <div className="flex justify-between items-center text-[11px] font-black uppercase tracking-widest text-black px-3">
+                    <span>Sub-Total <span className="font-marathi text-[8px] opacity-40 ml-1">एकूण</span></span>
+                    <span className="text-xl">₹{subTotal.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</span>
                   </div>
                   
-                  <div className="flex justify-between items-center text-[11px] font-black uppercase tracking-widest text-black px-2 pb-4 border-b border-black/10">
+                  <div className="flex justify-between items-center text-[11px] font-black uppercase tracking-widest text-black px-3 pb-4 border-b border-black/10">
                     <div className="flex items-center gap-3">
-                      <span>GST (18%) <span className="opacity-40 ml-1">कर</span></span>
+                      <span>GST (18%) <span className="font-marathi text-[8px] opacity-40 ml-1">कर</span></span>
                       <button 
                         onClick={() => setGstEnabled(!gstEnabled)}
-                        className={`no-print text-[9px] px-2.5 py-1 rounded-full font-black transition-all ${gstEnabled ? 'bg-blue-100 text-blue-700 ring-2 ring-blue-700/20' : 'bg-slate-200 text-slate-500 ring-1 ring-slate-400/20'}`}
+                        className={`no-print text-[9px] px-2.5 py-1 rounded-full font-black transition-all ${gstEnabled ? 'bg-blue-600 text-white' : 'bg-slate-200 text-slate-500'}`}
                       >
                         {gstEnabled ? 'ENABLED' : 'DISABLED'}
                       </button>
@@ -399,121 +468,66 @@ const App: React.FC = () => {
                     </span>
                   </div>
 
-                  <div className="bg-black text-white p-6 rounded-3xl shadow-2xl shadow-blue-100 relative overflow-hidden border-b-8 border-[#0b5fb4]">
-                    <div className="absolute top-0 right-0 w-24 h-24 bg-white/5 rounded-full -mr-12 -mt-12"></div>
+                  <div className="bg-black text-white p-7 rounded-[2.5rem] shadow-2xl relative overflow-hidden border-b-8 border-[#0b5fb4]">
                     <div className="relative z-10">
-                      <div className="flex justify-between items-start">
-                        <span className="text-[10px] font-black uppercase tracking-[0.4em] text-white/40">GRAND TOTAL</span>
-                        <i className="fa-solid fa-award text-[#ffda00] text-xl"></i>
+                      <div className="flex justify-between items-start mb-1">
+                        <span className="text-[11px] font-black uppercase tracking-[0.5em] text-white/40">GRAND TOTAL</span>
+                        <i className="fa-solid fa-award text-[#ffda00]"></i>
                       </div>
-                      <div className="text-3xl font-black text-[#ffda00] tracking-tighter mt-1 leading-none">
+                      <div className="text-4xl font-black text-[#ffda00] tracking-tighter leading-none">
                         ₹{grandTotal.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
                       </div>
-                      <div className="text-[10px] font-black uppercase tracking-[0.1em] text-white/30 mt-2 font-marathi">एकूण देय रक्कम</div>
+                      <div className="text-[9px] font-black uppercase tracking-[0.2em] text-white/20 mt-2 font-marathi">एकूण देय रक्कम</div>
                     </div>
                   </div>
                 </div>
               </div>
 
-              {/* Signature Area */}
-              <div className="mt-20 flex justify-between px-6 pb-6">
+              {/* Footer / Signs */}
+              <div className="mt-20 flex justify-between px-10 pb-6">
                 <div className="text-center w-52">
-                  <div className="h-16 flex items-center justify-center italic text-black/10 font-bold">Sign Here</div>
-                  <div className="border-t-4 border-black pt-3 text-[11px] font-black uppercase tracking-[0.2em] text-black">
-                    Customer Signature
+                  <div className="h-14"></div>
+                  <div className="border-t-4 border-black pt-3 text-[12px] font-black uppercase tracking-widest text-black">
+                    Customer Sign
                   </div>
                 </div>
                 <div className="text-center w-64">
-                  <div className="h-16 flex items-center justify-center">
-                    <div className="px-5 py-1.5 rounded-full border-2 border-[#0b5fb4] bg-blue-50 text-[10px] font-black text-[#0b5fb4] uppercase tracking-widest flex items-center gap-2">
-                      <i className="fa-solid fa-check-double"></i> Verified Billing
+                  <div className="h-14 flex items-center justify-center">
+                    <div className="bg-blue-50 border-2 border-[#0b5fb4] text-[#0b5fb4] px-4 py-1 rounded-full text-[10px] font-black uppercase tracking-widest">
+                       VALID INVOICE
                     </div>
                   </div>
-                  <div className="border-t-4 border-black pt-3 text-[12px] font-black uppercase tracking-[0.2em] text-black">
+                  <div className="border-t-4 border-black pt-3 text-[13px] font-black uppercase tracking-widest text-black">
                     For City Car Services
                   </div>
                 </div>
               </div>
             </div>
 
-            {/* Footer Ribbon */}
-            <div className="bg-black text-white py-6 px-12 flex justify-between items-center text-[9px] font-black uppercase tracking-[0.3em]">
+            {/* Bottom Strip */}
+            <div className="bg-black text-white/40 py-8 px-14 flex justify-between items-center text-[10px] font-black uppercase tracking-[0.4em] shrink-0 border-t-4 border-[#0b5fb4]">
                <span className="flex items-center gap-3">
-                 <i className="fa-solid fa-shield-heart text-[#ffda00] text-sm"></i>
-                 Premium Auto Care Studio
+                 <i className="fa-solid fa-car-rear text-[#ffda00]"></i> All Cars Specialist
                </span>
-               <span className="text-white/50 border-x border-white/10 px-8">Service Excellence Since 2012</span>
-               <span className="flex items-center gap-2">
-                 <i className="fa-solid fa-map-location-dot"></i>
-                 citycarservice.com
-               </span>
+               <span>Thank you!</span>
+               <span>citycarservice.com</span>
             </div>
-
           </div>
         </div>
       </main>
 
       <datalist id="services-list">
-        {SERVICE_OPTIONS.map((opt, i) => (
-          <option key={i} value={opt} />
-        ))}
+        {SERVICE_OPTIONS.map((opt, i) => <option key={i} value={opt} />)}
       </datalist>
 
       <style>{`
-        .a4-container {
-          width: 210mm;
-          min-height: 297mm;
-          height: 297mm;
-          position: relative;
-        }
-
-        .font-marathi {
-          font-family: 'Noto Sans Devanagari', sans-serif;
-        }
-
-        /* Hide interactive UI during PDF generation */
-        .is-printing .no-print,
-        .is-printing button {
-          display: none !important;
-        }
-        
-        /* Ensure inputs look like text in print */
-        .is-printing input {
-          border: none !important;
-          background: transparent !important;
-          padding-left: 0 !important;
-          padding-right: 0 !important;
-        }
-
-        /* Prevent zooming/scaling artifacts in print */
-        @media screen {
-          #invoice-capture {
-            transform-origin: top center;
-          }
-        }
-        
-        input::-webkit-outer-spin-button,
-        input::-webkit-inner-spin-button {
-          -webkit-appearance: none;
-          margin: 0;
-        }
-        
-        input[type=number] {
-          -moz-appearance: textfield;
-        }
-
-        .custom-h-scroll::-webkit-scrollbar {
-          width: 6px;
-          height: 8px;
-        }
-        .custom-h-scroll::-webkit-scrollbar-track {
-          background: #e2e8f0;
-          border-radius: 10px;
-        }
-        .custom-h-scroll::-webkit-scrollbar-thumb {
-          background: #0b5fb4;
-          border-radius: 10px;
-        }
+        .a4-container { width: 210mm; min-height: 297mm; height: auto; position: relative; }
+        .font-marathi { font-family: 'Noto Sans Devanagari', sans-serif; }
+        .is-printing .no-print { display: none !important; }
+        .is-printing input { border: none !important; background: transparent !important; padding: 0 !important; }
+        table { border-collapse: collapse !important; border: 1px solid black; }
+        th, td { border: 1px solid black !important; }
+        input::-webkit-outer-spin-button, input::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
       `}</style>
     </div>
   );

@@ -4,9 +4,8 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>City Car Services - Invoice Editor</title>
+    <title>City Car Services - Elite Billing</title>
     <script src="https://cdn.tailwindcss.com"></script>
-    <!-- Explicitly loading specific weights to ensure PDF rendering picks them up -->
     <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:ital,wght@0,400;0,500;0,600;0,700;0,800;1,400&family=Noto+Sans+Devanagari:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css" />
     <script src="https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js"></script>
@@ -24,31 +23,34 @@
         background-color: #f1f5f9;
         margin: 0;
         padding: 0;
+        color: black; /* Standardize all text to black */
       }
       
-      /* Horizontal Scrollbar Styles */
       .custom-h-scroll::-webkit-scrollbar {
-        height: 8px;
+        height: 10px;
       }
       .custom-h-scroll::-webkit-scrollbar-track {
-        background: #f1f1f1;
+        background: #00000010;
         border-radius: 10px;
       }
       .custom-h-scroll::-webkit-scrollbar-thumb {
-        background: #cbd5e1;
+        background: #0b5fb4;
         border-radius: 10px;
-      }
-      .custom-h-scroll::-webkit-scrollbar-thumb:hover {
-        background: #94a3b8;
       }
 
       @media print {
         .no-print { display: none !important; }
+        * { color: black !important; border-color: black !important; }
       }
       
-      /* Ensure fonts render correctly in canvas */
       input, select, textarea, button {
         font-family: inherit;
+        color: black;
+      }
+
+      /* Fix for html2canvas rendering high quality fonts */
+      #invoice-capture {
+        text-rendering: optimizeLegibility;
       }
     </style>
   <script type="importmap">

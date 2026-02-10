@@ -13,7 +13,7 @@ export interface CustomerInfo {
 }
 
 export interface InvoiceData {
-  id: string; // unique record id
+  id: string;
   invoiceId: number;
   date: string;
   customer: CustomerInfo;
