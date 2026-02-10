@@ -1,0 +1,5 @@
+{
+  "name": "City Car Services Invoice Manager",
+  "description": "A professional bilingual (English/Marathi) invoice generation tool for automotive services with PDF export, dynamic tax calculations, and persistent invoice numbering.",
+  "requestFramePermissions": []
+}
